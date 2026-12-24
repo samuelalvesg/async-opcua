@@ -163,16 +163,6 @@ pub(crate) async fn create_monitored_items(
         return service_fault!(request, StatusCode::BadSubscriptionIdInvalid);
     };
 
-    let max_per_sub = request
-        .info
-        .config
-        .limits
-        .subscriptions
-        .max_monitored_items_per_sub;
-    if max_per_sub > 0 && max_per_sub < len + items_to_create.len() {
-        return service_fault!(request, StatusCode::BadTooManyMonitoredItems);
-    }
-
     // Try to get EURange for each item with a percent deadband filter.
     let mut items_needing_deadband = Vec::new();
     for item in &items_to_create {
@@ -208,6 +198,27 @@ pub(crate) async fn create_monitored_items(
             })
             .collect()
     };
+
+    // Create what fits in the subscription and mark the rest as failed, so the
+    // results line up with the request. Items that already failed validation
+    // are not created, and do not use up capacity.
+    let max_per_sub = request
+        .info
+        .config
+        .limits
+        .subscriptions
+        .max_monitored_items_per_sub;
+    // When everything fits, no item can be marked, so skip the pass.
+    if max_per_sub > 0 && len.saturating_add(items.len()) > max_per_sub {
+        let mut remaining = max_per_sub.saturating_sub(len);
+        for item in items.iter_mut().filter(|i| i.is_pending_node_manager()) {
+            if remaining == 0 {
+                item.set_status(StatusCode::BadTooManyMonitoredItems);
+            } else {
+                remaining -= 1;
+            }
+        }
+    }
 
     // Try to register the items immediately. If this fails the request is invalid, but
     // we should generally have already checked that above.
