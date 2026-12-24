@@ -12,6 +12,28 @@
 
 pub mod address_space;
 pub mod authenticator;
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod bench_support {
+    use std::sync::atomic::AtomicU8;
+    /// Bench only: 0 = old fail-fast, 1 = filter loop, 2 = explicit loop, 3 = guarded, 4 = guarded + no ids when full.
+    pub static CAPACITY_VARIANT: AtomicU8 = AtomicU8::new(255);
+
+    /// Variant in use. 255 means unset, then `OPCUA_CAP_VARIANT` or 1 is used.
+    pub fn variant() -> u8 {
+        use std::sync::atomic::Ordering;
+        let v = CAPACITY_VARIANT.load(Ordering::Relaxed);
+        if v != 255 {
+            return v;
+        }
+        let from_env = std::env::var("OPCUA_CAP_VARIANT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        CAPACITY_VARIANT.store(from_env, Ordering::Relaxed);
+        from_env
+    }
+}
 mod builder;
 mod config;
 pub mod diagnostics;

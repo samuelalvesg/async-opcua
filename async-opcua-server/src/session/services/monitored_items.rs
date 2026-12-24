@@ -163,6 +163,20 @@ pub(crate) async fn create_monitored_items(
         return service_fault!(request, StatusCode::BadSubscriptionIdInvalid);
     };
 
+    let variant = crate::bench_support::variant();
+    let max_per_sub = request
+        .info
+        .config
+        .limits
+        .subscriptions
+        .max_monitored_items_per_sub;
+    // V0: the old fail-fast check.
+    if variant == 0 && max_per_sub > 0 && max_per_sub < len + items_to_create.len() {
+        return service_fault!(request, StatusCode::BadTooManyMonitoredItems);
+    }
+    // V4: every pending item will be rejected, so no id is needed for any of them.
+    let already_full = variant == 4 && max_per_sub > 0 && len >= max_per_sub;
+
     // Try to get EURange for each item with a percent deadband filter.
     let mut items_needing_deadband = Vec::new();
     for item in &items_to_create {
@@ -188,7 +202,7 @@ pub(crate) async fn create_monitored_items(
                 let range = ranges.get(&r.item_to_monitor.node_id).copied();
                 CreateMonitoredItem::new(
                     r,
-                    request.info.monitored_item_id_handle.next(),
+                    if already_full { 0 } else { request.info.monitored_item_id_handle.next() },
                     request.request.subscription_id,
                     &request.info,
                     request.request.timestamps_to_return,
@@ -199,22 +213,42 @@ pub(crate) async fn create_monitored_items(
             .collect()
     };
 
-    // Create what fits in the subscription and mark the rest as failed, so the
-    // results line up with the request. Items that already failed validation
-    // are not created, and do not use up capacity.
-    let max_per_sub = request
-        .info
-        .config
-        .limits
-        .subscriptions
-        .max_monitored_items_per_sub;
-    if max_per_sub > 0 {
+    if variant != 0 && max_per_sub > 0 {
         let mut remaining = max_per_sub.saturating_sub(len);
-        for item in items.iter_mut().filter(|i| i.is_pending_node_manager()) {
-            if remaining == 0 {
-                item.set_status(StatusCode::BadTooManyMonitoredItems);
-            } else {
-                remaining -= 1;
+        match variant {
+            1 => {
+                for item in items.iter_mut().filter(|i| i.is_pending_node_manager()) {
+                    if remaining == 0 {
+                        item.set_status(StatusCode::BadTooManyMonitoredItems);
+                    } else {
+                        remaining -= 1;
+                    }
+                }
+            }
+            2 => {
+                for item in &mut items {
+                    if !item.is_pending_node_manager() {
+                        continue;
+                    }
+                    if remaining == 0 {
+                        item.set_status(StatusCode::BadTooManyMonitoredItems);
+                    } else {
+                        remaining -= 1;
+                    }
+                }
+            }
+            _ => {
+                // V3/V4: when len + n <= max, remaining >= n >= number of pending items,
+                // so nothing can be marked and the pass is skipped.
+                if len.saturating_add(items.len()) > max_per_sub {
+                    for item in items.iter_mut().filter(|i| i.is_pending_node_manager()) {
+                        if remaining == 0 {
+                            item.set_status(StatusCode::BadTooManyMonitoredItems);
+                        } else {
+                            remaining -= 1;
+                        }
+                    }
+                }
             }
         }
     }

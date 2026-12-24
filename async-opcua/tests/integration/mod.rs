@@ -1,4 +1,6 @@
 mod browse;
+mod capacity_bench;
+mod capacity_micro;
 mod channel_renewal;
 mod core_tests;
 mod custom_types;
