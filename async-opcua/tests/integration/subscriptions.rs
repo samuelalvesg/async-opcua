@@ -1677,3 +1677,134 @@ async fn per_call_limit_still_rejects_whole_call() {
         .unwrap_err();
     assert_eq!(e.status(), StatusCode::BadTooManyOperations);
 }
+
+/// Two calls on the same subscription that run at the same time cannot go past the limit
+/// together. The first call is held between reading the subscription and registering its
+/// items, by blocking the EURange read of a percent deadband item, while the second call
+/// fills the subscription.
+#[tokio::test]
+async fn concurrent_create_monitored_items_do_not_exceed_subscription_limit() {
+    let mut server = test_server();
+    server
+        .limits_mut()
+        .subscriptions
+        .max_monitored_items_per_sub = 2;
+    let mut tester = Tester::new(server, false).await;
+    let nm = tester
+        .handle
+        .node_managers()
+        .get_of_type::<TestNodeManager>()
+        .unwrap();
+    let (session, lp) = tester.connect_default().await.unwrap();
+    lp.spawn();
+    timeout(Duration::from_secs(2), session.wait_for_connection())
+        .await
+        .unwrap();
+
+    let id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        VariableBuilder::new(&id, "WithRange", "WithRange")
+            .value(6.0f64)
+            .data_type(DataTypeId::Double)
+            .access_level(AccessLevel::CURRENT_READ)
+            .user_access_level(AccessLevel::CURRENT_READ)
+            .build()
+            .into(),
+        &ObjectId::ObjectsFolder.into(),
+        &ReferenceTypeId::Organizes.into(),
+        Some(&VariableTypeId::BaseDataVariableType.into()),
+        Vec::new(),
+    );
+    let prop_id = nm.inner().next_node_id();
+    nm.inner().add_node(
+        nm.address_space(),
+        tester.handle.type_tree(),
+        VariableBuilder::new(&prop_id, "EURange", "EURange")
+            .value(Range {
+                low: 5.0,
+                high: 15.0,
+            })
+            .data_type(DataTypeId::Range)
+            .access_level(AccessLevel::CURRENT_READ)
+            .user_access_level(AccessLevel::CURRENT_READ)
+            .build()
+            .into(),
+        &id,
+        &ReferenceTypeId::HasProperty.into(),
+        Some(&VariableTypeId::PropertyType.into()),
+        Vec::new(),
+    );
+
+    let (notifs, _data, _) = ChannelNotifications::new();
+    let sub = session
+        .create_subscription(Duration::from_millis(100), 100, 20, 1000, 0, true, notifs)
+        .await
+        .unwrap();
+
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *nm.inner().issues().read_gate.lock() = Some(gate.clone());
+
+    let held = session.create_monitored_items(
+        sub,
+        TimestampsToReturn::Both,
+        vec![MonitoredItemCreateRequest {
+            item_to_monitor: ReadValueId {
+                node_id: id.clone(),
+                attribute_id: AttributeId::Value as u32,
+                ..Default::default()
+            },
+            monitoring_mode: MonitoringMode::Reporting,
+            requested_parameters: MonitoringParameters {
+                sampling_interval: 0.0,
+                queue_size: 10,
+                discard_oldest: true,
+                filter: ExtensionObject::from_message(DataChangeFilter {
+                    trigger: DataChangeTrigger::StatusValue,
+                    deadband_type: DeadbandType::Percent as u32,
+                    deadband_value: 20.0,
+                }),
+                ..Default::default()
+            },
+        }],
+    );
+    let fill = async {
+        // Wait until the held call is blocked reading the EURange, which is after it has
+        // looked up the subscription and before it registers its item.
+        timeout(Duration::from_secs(2), async {
+            while nm
+                .inner()
+                .issues()
+                .reads_at_gate
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let res = session
+            .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(2))
+            .await;
+        *nm.inner().issues().read_gate.lock() = None;
+        gate.add_permits(100);
+        res
+    };
+    let (held_res, fill_res) = timeout(Duration::from_secs(5), async { tokio::join!(held, fill) })
+        .await
+        .unwrap();
+
+    assert_eq!(statuses!(fill_res.unwrap()), vec![StatusCode::Good; 2]);
+    assert_eq!(
+        statuses!(held_res.unwrap()),
+        vec![StatusCode::BadTooManyMonitoredItems]
+    );
+    // The subscription holds exactly the limit.
+    let res = session
+        .create_monitored_items(sub, TimestampsToReturn::Both, existing_nodes(1))
+        .await
+        .unwrap();
+    assert_eq!(statuses!(res), vec![StatusCode::BadTooManyMonitoredItems]);
+}
