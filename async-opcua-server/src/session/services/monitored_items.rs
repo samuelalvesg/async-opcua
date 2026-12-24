@@ -156,12 +156,15 @@ pub(crate) async fn create_monitored_items(
         request.request.items_to_create,
         request.info.operational_limits.max_monitored_items_per_call
     );
-    let Some(len) = request
+    // Fail early on an unknown subscription. Capacity is checked when the items are
+    // registered, since the count can change while this call awaits.
+    if request
         .subscriptions
         .get_monitored_item_count(request.session_id, request.request.subscription_id)
-    else {
+        .is_none()
+    {
         return service_fault!(request, StatusCode::BadSubscriptionIdInvalid);
-    };
+    }
 
     // Try to get EURange for each item with a percent deadband filter.
     let mut items_needing_deadband = Vec::new();
@@ -199,34 +202,17 @@ pub(crate) async fn create_monitored_items(
             .collect()
     };
 
-    // Create what fits in the subscription and mark the rest as failed, so the
-    // results line up with the request. Items that already failed validation
-    // are not created, and do not use up capacity.
-    let max_per_sub = request
-        .info
-        .config
-        .limits
-        .subscriptions
-        .max_monitored_items_per_sub;
-    // When everything fits, no item can be marked, so skip the pass.
-    if max_per_sub > 0 && len.saturating_add(items.len()) > max_per_sub {
-        let mut remaining = max_per_sub.saturating_sub(len);
-        for item in items.iter_mut().filter(|i| i.is_pending_node_manager()) {
-            if remaining == 0 {
-                item.set_status(StatusCode::BadTooManyMonitoredItems);
-            } else {
-                remaining -= 1;
-            }
-        }
-    }
-
     // Try to register the items immediately. If this fails the request is invalid, but
     // we should generally have already checked that above.
+    // Items that do not fit in the subscription get `BadTooManyMonitoredItems` here, in
+    // their own result, so the call creates what fits. The check runs under the lock that
+    // registers the items, so concurrent calls cannot go past the limit together. Items
+    // that already failed validation are not registered and do not use up capacity.
     // This returns a handle that if dropped before `finish` is called, removes the items.
     let pending = match request.subscriptions.register_pending_monitored_items(
         request.session_id,
         request.request.subscription_id,
-        &items,
+        &mut items,
     ) {
         Ok(p) => p,
         Err(e) => return service_fault!(request, e),
